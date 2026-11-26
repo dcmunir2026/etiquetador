@@ -9,7 +9,7 @@ import { REQUIRES_PROJECT } from '@/lib/views';
 import {
   getDashboard, getDimensionCatalog, getFragmentSample, getKappaData, getMirrorComparison,
   getPackages, getPreviewTargets, getProjectDimensions, getProjectMembers, getProjectSettings,
-  getQualValidationTeams, getReportData,
+  getQualValidationTeams, getQualBreakdown, getReportData,
   getScales, getSegmentationConfigs, getTaggingData, getTaggingDataForPackage,
   getTaxonomyCatalog, getTeamValidations, getTeams, getUploads,
 } from '@/lib/queries';
@@ -263,8 +263,13 @@ export async function renderView(view: string, searchParams: ViewSearchParams = 
     }
 
     case 'validacion': {
-      const teams = await getQualValidationTeams(projectId);
-      return <ValidacionView projectId={projectId} teams={teams} readOnly={readOnly} />;
+      const [teams, breakdown] = await Promise.all([
+        getQualValidationTeams(projectId),
+        getQualBreakdown(projectId),
+      ]);
+      return (
+        <ValidacionView projectId={projectId} teams={teams} breakdown={breakdown} readOnly={readOnly} />
+      );
     }
 
     case 'reporte': {

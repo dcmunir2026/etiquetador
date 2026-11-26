@@ -12,7 +12,7 @@ import { getDb } from '@/db/client';
 import {
   annotations, auditLog, corpusUploads, dimensionValues, dimensions, fragments,
   packageAssignments, packageFragments, packages, projectMembers, projectTaxonomies,
-  qualCorrections, qualValidations, segmentationConfigs, taxonomyDimensions,
+  qualClosures, qualCorrections, qualValidations, segmentationConfigs, taxonomyDimensions,
   teamMembers, teams, users,
   type ConsensusMetric, type SegmentationUnit, type UserRole,
 } from '@/db/schema';
@@ -20,12 +20,13 @@ import { authorize, requireUser } from '@/lib/session';
 import {
   buildCascade, flattenCascade, isComplete, pruneAnswers, type CascadeDimension,
 } from '@/lib/cascade';
-import { getProjectDimensions } from '@/lib/queries';
+import { getProjectDimensions, getQualBreakdown } from '@/lib/queries';
 import { segTokenize, segSlice, segCount } from '@/lib/segmentation';
 import {
   groupPrefragmented, prefragmentedStats, MAX_PREFRAGMENTED, type PrefragmentedPiece,
 } from '@/lib/prefragmented';
 import { isUploadDeletable, lockedUploadPackages } from '@/lib/uploads';
+import { canCloseQualValidation } from '@/lib/qualDiscrepancy';
 
 export type ActionResult = { ok: true; id?: string } | { ok: false; error: string };
 
@@ -1090,6 +1091,63 @@ export async function correctQualFragment(input: {
   await audit('qual.correct', 'qual_validation', input.validationId, undefined, { count: changed.length });
   revalidatePath('/', 'layout');
   return { ok: true, id: input.validationId };
+}
+
+/**
+ * Sign off a team's qualitative validation.
+ *
+ * Closing is the certificate: the figures of the sample are frozen with
+ * who closed them and when, so the final discrepancy of that round stays
+ * on record even if the sample is later extended or the validator
+ * changes their mind. It only makes sense on a finished sample — a
+ * validation with fragments still pending is not a finished job.
+ */
+export async function closeQualValidation(input: {
+  projectId: string; teamId: string; note?: string;
+}): Promise<ActionResult> {
+  const gate = await authorize('validacion', input.projectId);
+  if (!gate.ok) return { ok: false, error: gate.error };
+  const db = getDb();
+  const user = await requireUser();
+
+  // The same computation the screen shows, read fresh: a validation can
+  // have moved between drawing the screen and pressing the button.
+  const data = await getQualBreakdown(input.projectId);
+  const team = data.teams.find((t) => t.teamId === input.teamId);
+  if (!team) return { ok: false, error: 'Equipo no encontrado en este proyecto.' };
+
+  const canClose = canCloseQualValidation(team.breakdown);
+  if (!canClose.ok) return { ok: false, error: canClose.error! };
+
+  const [pkg] = await db.select({ id: packages.id }).from(packages)
+    .where(and(eq(packages.projectId, input.projectId), eq(packages.teamId, input.teamId)))
+    .limit(1);
+
+  const b = team.breakdown;
+  const [closure] = await db.insert(qualClosures).values({
+    projectId: input.projectId,
+    teamId: input.teamId,
+    packageId: pkg?.id ?? null,
+    sampleSize: b.sample,
+    reviewed: b.reviewed,
+    correctedFragments: b.correctedFragments,
+    reviewedLabels: b.reviewedLabels,
+    correctedLabels: b.correctedLabels,
+    labelRate: b.labelRate,
+    fragmentRate: b.fragmentRate,
+    closedBy: user.id,
+    note: input.note?.trim() || null,
+  }).returning();
+
+  await audit('qual.close', 'team', input.teamId, input.projectId, {
+    teamName: team.teamName,
+    sample: b.sample,
+    labelRate: b.labelRate,
+    fragmentRate: b.fragmentRate,
+    closureId: closure?.id,
+  });
+  revalidatePath('/', 'layout');
+  return { ok: true, id: closure?.id };
 }
 
 // ─── User soft-delete ──────────────────────────────────────────────────

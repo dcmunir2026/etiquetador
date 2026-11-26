@@ -1,11 +1,16 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import type { QualSampleFragment, QualTeamRow } from '@/lib/queries';
+import type {
+  QualBreakdownData, QualBreakdownRow, QualSampleFragment, QualTeamRow,
+} from '@/lib/queries';
 import { loadQualSample } from '@/app/actions/reads';
-import { approveQualFragment, buildQualSample, correctQualFragment } from '@/app/actions/workflow';
-import { EmptyState, Kpi, Progress, ago, num, pct } from './shared';
+import {
+  approveQualFragment, buildQualSample, closeQualValidation, correctQualFragment,
+} from '@/app/actions/workflow';
+import { canCloseQualValidation } from '@/lib/qualDiscrepancy';
+import { BenchRow, EmptyState, Kpi, Progress, ago, num, pct } from './shared';
 import { Modal } from './TeamDiscrepanciesView';
 
 const STATUS_STYLE: Record<string, { label: string; bg: string; txt: string; dot: string }> = {
@@ -15,7 +20,9 @@ const STATUS_STYLE: Record<string, { label: string; bg: string; txt: string; dot
 };
 
 /** Qualitative review: a sample per team, approved or corrected label by label. */
-export function ValidacionView({ projectId, teams, readOnly = false }: { projectId: string; teams: QualTeamRow[]; readOnly?: boolean }) {
+export function ValidacionView({ projectId, teams, breakdown, readOnly = false }: {
+  projectId: string; teams: QualTeamRow[]; breakdown: QualBreakdownData; readOnly?: boolean;
+}) {
   const router = useRouter();
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -24,6 +31,20 @@ export function ValidacionView({ projectId, teams, readOnly = false }: { project
   const [index, setIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [detail, setDetail] = useState<QualBreakdownRow | null>(null);
+  const [closing, setClosing] = useState<QualBreakdownRow | null>(null);
+
+  // The dimension names come from the project-wide breakdown, which
+  // aggregates every team: any dimension a team's breakdown mentions is
+  // in there.
+  const dimNames = useMemo(
+    () => new Map(breakdown.byDimension.map((d) => [d.dimensionId, d.name])),
+    [breakdown],
+  );
+  const breakdownByTeam = useMemo(
+    () => new Map(breakdown.teams.map((t) => [t.teamId, t])),
+    [breakdown],
+  );
 
   const visible = teams.filter((t) => {
     if (statusFilter !== 'all' && t.status !== statusFilter) return false;
@@ -35,6 +56,7 @@ export function ValidacionView({ projectId, teams, readOnly = false }: { project
   const total = teams.reduce((a, t) => a + t.total, 0);
   const reviewed = teams.reduce((a, t) => a + t.reviewed, 0);
   const corrected = teams.reduce((a, t) => a + t.corrected, 0);
+  const overall = breakdown.overall;
 
   async function open(team: QualTeamRow) {
     setOpenTeam(team);
@@ -110,12 +132,16 @@ export function ValidacionView({ projectId, teams, readOnly = false }: { project
           <thead>
             <tr>
               <th>Equipo</th><th>Paquete</th><th>Muestra</th><th>Revisados</th>
-              <th>Pendientes</th><th>Estado</th><th>Última rev.</th><th />
+              <th>Pendientes</th><th>Estado</th><th>Discrepancia detectada</th>
+              <th>Última rev.</th><th />
             </tr>
           </thead>
           <tbody>
             {visible.map((t) => {
               const st = STATUS_STYLE[t.status]!;
+              const bd = breakdownByTeam.get(t.teamId);
+              const b = bd?.breakdown;
+              const canClose = b ? canCloseQualValidation(b).ok : false;
               return (
                 <tr key={t.teamId}>
                   <td>
@@ -138,8 +164,26 @@ export function ValidacionView({ projectId, teams, readOnly = false }: { project
                       {st.label}
                     </span>
                   </td>
-                  <td><small style={{ color: 'var(--ink-3)' }}>{ago(t.lastReview)}</small></td>
                   <td>
+                    {b && b.reviewedLabels > 0 ? (
+                      <>
+                        <b style={{ fontSize: 13 }}>{pct(b.labelRate ?? 0, 1)}</b><br />
+                        <small style={{ color: 'var(--ink-3)' }}>
+                          {num(b.correctedLabels)}/{num(b.reviewedLabels)} etiquetas
+                          {b.fragmentRate !== null && ` · ${pct(b.fragmentRate)} de los fragmentos`}
+                        </small>
+                      </>
+                    ) : (
+                      <small style={{ color: 'var(--ink-3)' }}>—</small>
+                    )}
+                    {bd?.closure && (
+                      <><br /><small style={{ color: 'var(--ok)' }}>
+                        Certificada el {ago(bd.closure.closedAt)}
+                      </small></>
+                    )}
+                  </td>
+                  <td><small style={{ color: 'var(--ink-3)' }}>{ago(t.lastReview)}</small></td>
+                  <td style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
                     {t.total === 0 ? (
                       <button className="btn-mini" disabled={busy || readOnly} onClick={() => makeSample(t)}>
                         Generar muestra
@@ -149,17 +193,75 @@ export function ValidacionView({ projectId, teams, readOnly = false }: { project
                         {readOnly ? 'Consultar →' : 'Revisar →'}
                       </button>
                     )}
+                    {bd && bd.breakdown.sample > 0 && (
+                      <button className="btn-mini" title="Ver correcciones por dimensión"
+                              onClick={() => setDetail(bd)}>
+                        Desglose
+                      </button>
+                    )}
+                    {bd && canClose && !readOnly && (
+                      <button className="btn-mini primary-mini"
+                              title={bd.closure ? 'Volver a certificar con las cifras de ahora' : 'Certificar el resultado de la validación'}
+                              onClick={() => setClosing(bd)}>
+                        {bd.closure ? 'Volver a cerrar' : 'Cerrar validación'}
+                      </button>
+                    )}
                   </td>
                 </tr>
               );
             })}
             {visible.length === 0 && (
-              <tr><td colSpan={8} style={{ padding: 30, textAlign: 'center', color: 'var(--ink-3)' }}>
+              <tr><td colSpan={9} style={{ padding: 30, textAlign: 'center', color: 'var(--ink-3)' }}>
                 No hay equipos que coincidan con el filtro.
               </td></tr>
             )}
           </tbody>
         </table>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <h3 style={{ marginTop: 0 }}>
+          Resultado de la validación cualitativa
+          <span className="count">{breakdown.closedTeams}/{teams.filter((t) => t.total > 0).length} equipos cerrados</span>
+        </h3>
+        {overall.reviewedLabels === 0 ? (
+          <EmptyState title="Sin muestra revisada">
+            Genera una muestra por equipo para ver el resultado del proceso.
+          </EmptyState>
+        ) : (
+          <>
+            <div className="grid g-4" style={{ marginBottom: 16 }}>
+              <Kpi label="Discrepancia detectada" value={pct(overall.labelRate ?? 0, 1)}
+                   tone={(overall.labelRate ?? 0) > 0 ? 'warn' : 'ok'}
+                   delta={`${num(overall.correctedLabels)} de ${num(overall.reviewedLabels)} etiquetas`} />
+              <Kpi label="Fragmentos corregidos" value={pct(overall.fragmentRate ?? 0, 1)}
+                   delta={`${num(overall.correctedFragments)} de ${num(overall.reviewed)} revisados`} />
+              <Kpi label="Muestra revisada" value={num(overall.reviewed)}
+                   delta={`de ${num(overall.sample)} fragmentos (10%)`} />
+              <Kpi label="Equipos cerrados" value={breakdown.closedTeams}
+                   delta="validaciones acreditadas" />
+            </div>
+
+            <h3 style={{ fontSize: 14, fontWeight: 600, margin: '0 0 10px' }}>
+              Correcciones por dimensión
+            </h3>
+            {breakdown.byDimension.length === 0 ? (
+              <p style={{ color: 'var(--ink-3)', fontSize: 12.5 }}>El validador no ha corregido ninguna etiqueta.</p>
+            ) : (
+              breakdown.byDimension.map((d) => (
+                <BenchRow key={d.dimensionId} label={d.name} pct={d.pct}
+                          display={`${pct(d.pct)} (${d.corrected}/${d.comparable})`} />
+              ))
+            )}
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--line-soft)',
+                          fontSize: 12.5, color: 'var(--ink-3)' }}>
+              La <b>discrepancia detectada</b> es el porcentaje de etiquetas (fragmento × dimensión)
+              del 10% revisado que el validador tuvo que corregir: la misma unidad que la tasa de
+              error de la <a href="/validacion-cuantitativa" style={{ color: 'var(--primary-2)' }}>
+              validación cuantitativa</a>, para poder leerlas una junto a otra.
+            </div>
+          </>
+        )}
       </div>
 
       <div className="card" style={{ marginTop: 14, background: '#fdf6e3', border: '1px solid #e8d59a',
@@ -210,6 +312,135 @@ export function ValidacionView({ projectId, teams, readOnly = false }: { project
           )}
         </Modal>
       )}
+
+      {detail && (
+        <Modal title="Desglose de la validación cualitativa"
+               subtitle={`${detail.teamName} · ${detail.packageCode ?? '—'}`}
+               right={detail.breakdown.labelRate === null
+                 ? '—'
+                 : `Discrepancia detectada: ${pct(detail.breakdown.labelRate, 1)}`}
+               onClose={() => setDetail(null)} maxWidth={880}>
+          <h3 style={{ margin: '0 0 14px', fontSize: 14, fontWeight: 600 }}>Correcciones por dimensión</h3>
+          {detail.breakdown.byDimension.length === 0 ? (
+            <EmptyState title="Sin correcciones registradas">
+              Todavía no hay etiquetas corregidas en la muestra de este equipo.
+            </EmptyState>
+          ) : (
+            detail.breakdown.byDimension.map((d) => (
+              <BenchRow key={d.dimensionId} label={dimNames.get(d.dimensionId) ?? '—'} pct={d.pct}
+                        display={`${pct(d.pct)} (${d.corrected}/${d.comparable})`} />
+            ))
+          )}
+          <div style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--line-soft)',
+                        fontSize: 12.5, color: 'var(--ink-3)' }}>
+            {num(detail.breakdown.correctedLabels)} de {num(detail.breakdown.reviewedLabels)} etiquetas
+            del 10% revisado fueron corregidas
+            ({detail.breakdown.labelRate === null ? '—' : pct(detail.breakdown.labelRate, 1)}), y{' '}
+            {num(detail.breakdown.correctedFragments)} de {num(detail.breakdown.reviewed)} fragmentos
+            tienen al menos una corrección
+            ({detail.breakdown.fragmentRate === null ? '—' : pct(detail.breakdown.fragmentRate)}).
+            {detail.closure && (
+              <>
+                <br /><br />
+                Validación <b>certificada</b> el {ago(detail.closure.closedAt)}
+                {detail.closure.closedByName ? ` por ${detail.closure.closedByName}` : ''}:{' '}
+                {detail.closure.labelRate === null ? '—' : pct(detail.closure.labelRate, 1)} de las etiquetas.
+              </>
+            )}
+          </div>
+        </Modal>
+      )}
+
+      {closing && (
+        <CloseQualValidationDialog
+          projectId={projectId}
+          team={closing}
+          onClose={() => setClosing(null)}
+          onDone={(message) => { setClosing(null); setNotice(message); router.refresh(); }}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Confirmation dialog for signing off a team's qualitative validation.
+ *
+ * Closing freezes the figures of the sample with who closed them and
+ * when: it is the certificate of what the 10% review found. The dialog
+ * shows those figures before committing, because they are what gets
+ * recorded.
+ */
+function CloseQualValidationDialog({ projectId, team, onClose, onDone }: {
+  projectId: string;
+  team: QualBreakdownRow;
+  onClose: () => void;
+  onDone: (message: string) => void;
+}) {
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const b = team.breakdown;
+
+  async function confirm() {
+    setBusy(true);
+    setError(null);
+    const res = await closeQualValidation({ projectId, teamId: team.teamId, note });
+    setBusy(false);
+    if (!res.ok) { setError(res.error); return; }
+    onDone(`Validación de ${team.teamName} cerrada.`);
+  }
+
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(20,23,30,0.45)', zIndex: 60,
+                  backdropFilter: 'blur(2px)', overflowY: 'auto' }}>
+      <div className="picker-card" style={{ marginTop: 80, textAlign: 'left', maxWidth: 560 }}>
+        <h2 style={{ textAlign: 'center' }}>Cerrar la validación</h2>
+        <p className="lead" style={{ textAlign: 'center' }}>
+          Se guarda el resultado del 10% revisado con tu nombre y la fecha.
+        </p>
+
+        <div style={{ background: '#eaf2f8', border: '1px solid #b9d3e6', borderLeft: '3px solid var(--primary-2)',
+                      padding: '12px 14px', borderRadius: '0 6px 6px 0', marginBottom: 14,
+                      fontSize: 13, color: '#1d4a72' }}>
+          <b>{team.teamName}</b> · {num(b.sample)} fragmentos en la muestra,
+          {' '}{num(b.reviewed)} revisados.
+          <br /><br />
+          <b>Discrepancia detectada:</b> {b.labelRate === null ? '—' : pct(b.labelRate, 1)}{' '}
+          ({num(b.correctedLabels)} de {num(b.reviewedLabels)} etiquetas)
+          {' · '}
+          {b.fragmentRate === null ? '—' : pct(b.fragmentRate)} de los fragmentos
+          ({num(b.correctedFragments)} de {num(b.reviewed)}).
+          {team.closure && (
+            <>
+              <br /><br />
+              Este equipo ya estaba cerrado el {ago(team.closure.closedAt)}. Volver a cerrarlo guarda
+              una acreditación nueva con las cifras de ahora.
+            </>
+          )}
+        </div>
+
+        <div className="wiz-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+          <label>Nota (opcional)</label>
+          <textarea value={note} onChange={(e) => setNote(e.target.value)} style={{ minHeight: 50 }}
+                    placeholder="Contexto de la validación: qué se revisó, qué se decidió…" />
+        </div>
+
+        {error && (
+          <div style={{ fontSize: 12.5, color: 'var(--bad)', marginTop: 10 }}>{error}</div>
+        )}
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 16,
+                      paddingTop: 14, borderTop: '1px solid var(--line-soft)' }}>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            Cancelar
+          </button>
+          <button type="button" className="btn primary" onClick={confirm} disabled={busy}
+                  style={{ background: 'var(--ok)', borderColor: 'var(--ok)' }}>
+            {busy ? 'Cerrando…' : 'Cerrar la validación'}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

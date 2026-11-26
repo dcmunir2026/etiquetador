@@ -111,15 +111,15 @@ users → projects → taxonomies → dimensions → dimension_values
                             dimension_dependencies  (skip logic)
 ```
 
-**23 tablas.** Catálogo (12, de `init.ts`):
+**24 tablas.** Catálogo (12, de `init.ts`):
 `users`, `projects`, `project_members`, `intensity_scales`, `intensity_levels`,
 `dimensions`, `dimension_values`, `taxonomies`, `taxonomy_dimensions`,
 `project_taxonomies`, `segmentation_configs`, `audit_log`.
 
-Flujo de trabajo (11, de `init-workflow.ts`):
+Flujo de trabajo (12, de `init-workflow.ts`):
 `dimension_dependencies`, `corpus_uploads`, `fragments`, `teams`,
 `team_members`, `packages`, `package_fragments`, `package_assignments`,
-`annotations`, `qual_validations`, `qual_corrections`.
+`annotations`, `qual_validations`, `qual_corrections`, `qual_closures`.
 
 ### Dependencias entre dimensiones (skip logic)
 
@@ -282,7 +282,7 @@ La navegación es una sola página con `?view=`; el enrutado de datos vive en
 | `discrepancias-equipos` | ✅ calculado | — (solo lectura, por diseño) |
 | `graph-deps` | ✅ calculado | — |
 | `quant-validation` | ✅ calculado | ✅ devolver paquete al equipo |
-| `validacion` | ✅ | ✅ muestra, aprobar, corregir etiquetas |
+| `validacion` | ✅ | ✅ muestra, aprobar, corregir etiquetas, desglose y cierre |
 | `reporte` | ✅ calculado | — |
 | `kappa` | ✅ calculado | — |
 | `login` | — | — (Auth.js v5 con credenciales) |

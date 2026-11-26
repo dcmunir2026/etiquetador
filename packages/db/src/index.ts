@@ -16,6 +16,7 @@ import {
   boolean,
   timestamp,
   numeric,
+  real,
   uniqueIndex,
   index,
   primaryKey,
@@ -75,12 +76,28 @@ export const users = pgTable(
     isSuperAdmin: boolean('is_super_admin').notNull().default(false),
     /** bcrypt hash. NULL means the account cannot sign in yet. */
     passwordHash: text('password_hash'),
+    /**
+     * True when the account was provisioned with a default password (seed
+     * or admin reset). The auth middleware forces a redirect to the
+     * change-password screen while this is set, and the screen clears it
+     * after the user submits a new password. Invitees who set their own
+     * password via the redeem flow keep the default `false`.
+     */
+    mustChangePassword: boolean('must_change_password').notNull().default(false),
     emailVerifiedAt: timestamp('email_verified_at', { mode: 'date' }),
+    /**
+     * Soft-delete tombstone. NULL = active account. When set, the
+     * auth flow rejects sign-in (auth.ts → check deleted_at IS NULL),
+     * the Roles view hides the row from the default list, and the
+     * membership / annotation history stays intact for audit.
+     */
+    deletedAt: timestamp('deleted_at', { mode: 'date' }),
     createdAt: timestamp('created_at', { mode: 'date' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { mode: 'date' }).notNull().defaultNow(),
   },
   (t) => ({
     emailUnique: uniqueIndex('users_email_unique').on(t.email),
+    deletedAtIdx: index('users_deleted_at_idx').on(t.deletedAt),
   }),
 );
 
@@ -527,6 +544,47 @@ export const qualCorrections = pgTable(
   }),
 );
 
+/**
+ * Sign-off of a team's qualitative validation.
+ *
+ * The breakdown of what the validator found is computed live from the
+ * sample; this row is the certificate. It freezes the figures of the
+ * moment the validation was closed, with who closed it and when, so the
+ * final discrepancy of that round stays on record even if the sample is
+ * later extended or corrected. A new round of annotation opens a new
+ * sample and therefore a new closure, without losing the previous one.
+ */
+export const qualClosures = pgTable(
+  'qual_closures',
+  {
+    id: text('id').primaryKey().$defaultFn(() => newId()),
+    projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+    teamId: text('team_id').notNull().references(() => teams.id, { onDelete: 'cascade' }),
+    packageId: text('package_id').references(() => packages.id, { onDelete: 'set null' }),
+    /** Fragmentos de la muestra (10% del paquete) del equipo. */
+    sampleSize: integer('sample_size').notNull().default(0),
+    /** Fragmentos de la muestra ya revisados. */
+    reviewed: integer('reviewed').notNull().default(0),
+    /** Fragmentos revisados con al menos una corrección. */
+    correctedFragments: integer('corrected_fragments').notNull().default(0),
+    /** Etiquetas (fragmento × dimensión) que el validador tuvo delante. */
+    reviewedLabels: integer('reviewed_labels').notNull().default(0),
+    /** Etiquetas que el validador cambió: la discrepancia detectada. */
+    correctedLabels: integer('corrected_labels').notNull().default(0),
+    /** % de etiquetas corregidas, congelado al cerrar (0-1). */
+    labelRate: real('label_rate'),
+    /** % de fragmentos corregidos, congelado al cerrar (0-1). */
+    fragmentRate: real('fragment_rate'),
+    closedBy: text('closed_by').references(() => users.id, { onDelete: 'set null' }),
+    closedAt: timestamp('closed_at', { mode: 'date' }).notNull().defaultNow(),
+    note: text('note'),
+  },
+  (t) => ({
+    teamIdx: index('qual_closures_team_idx').on(t.teamId),
+    projectIdx: index('qual_closures_project_idx').on(t.projectId),
+  }),
+);
+
 // ─── INVITATION TOKENS (one-time magic-link sign-in) ─────────────────
 //
 // The raw token is base64url(32 random bytes). We store SHA-256(token) so a
@@ -725,6 +783,13 @@ export const qualCorrectionsRelations = relations(qualCorrections, ({ one }) => 
   dimension: one(dimensions, { fields: [qualCorrections.dimensionId], references: [dimensions.id] }),
 }));
 
+export const qualClosuresRelations = relations(qualClosures, ({ one }) => ({
+  project: one(projects, { fields: [qualClosures.projectId], references: [projects.id] }),
+  team: one(teams, { fields: [qualClosures.teamId], references: [teams.id] }),
+  package: one(packages, { fields: [qualClosures.packageId], references: [packages.id] }),
+  closedByUser: one(users, { fields: [qualClosures.closedBy], references: [users.id] }),
+}));
+
 export type DimensionDependency = typeof dimensionDependencies.$inferSelect;
 export type NewDimensionDependency = typeof dimensionDependencies.$inferInsert;
 export type CorpusUpload = typeof corpusUploads.$inferSelect;
@@ -747,5 +812,7 @@ export type QualValidation = typeof qualValidations.$inferSelect;
 export type NewQualValidation = typeof qualValidations.$inferInsert;
 export type QualCorrection = typeof qualCorrections.$inferSelect;
 export type NewQualCorrection = typeof qualCorrections.$inferInsert;
+export type QualClosure = typeof qualClosures.$inferSelect;
+export type NewQualClosure = typeof qualClosures.$inferInsert;
 export type InvitationToken = typeof invitationTokens.$inferSelect;
 export type NewInvitationToken = typeof invitationTokens.$inferInsert;

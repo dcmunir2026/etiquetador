@@ -47,7 +47,7 @@ import {
   annotations, corpusUploads, dimensionDependencies, dimensionValues, dimensions,
   fragments, intensityScales, invitationTokens, packageAssignments,
   packageFragments, packages, projectMembers, projectTaxonomies, projects,
-  qualCorrections, qualValidations, segmentationConfigs, taxonomies,
+  qualClosures, qualCorrections, qualValidations, segmentationConfigs, taxonomies,
   taxonomyDimensions, teamMembers, teams, users,
 } from '@/db/schema';
 import { isComplete, type CascadeDimension } from './cascade';
@@ -57,6 +57,7 @@ import {
   buildTeamComparison, type ComparisonRow, type DimensionComparison,
 } from './teamComparison';
 import { isUploadDeletable, lockedUploadPackages } from './uploads';
+import { computeQualBreakdown, type QualBreakdown, type QualReview } from './qualDiscrepancy';
 
 // ─── Catalogue ───────────────────────────────────────────────────────
 
@@ -1550,6 +1551,30 @@ export type QualTeamRow = {
   lastReview: Date | null;
 };
 
+/**
+ * The dimensions a fragment carries a consensus label for — that is, the
+ * ones the validator is shown in the review panel.
+ *
+ * Shared by the review panel and the breakdown so both agree on what
+ * "the labels the validator saw" means: a dimension that every annotator
+ * skipped is not shown, and free-text dimensions are not judged.
+ */
+function consensusDimensionsByFragment(
+  rows: Array<{ fragmentId: string; dimensionId: string; value: string | null; skipped: boolean }>,
+  freeText: Set<string>,
+): Map<string, Set<string>> {
+  const byFragment = new Map<string, Set<string>>();
+  for (const a of rows) {
+    if (a.skipped || a.value === null) continue;
+    if (freeText.has(a.dimensionId)) continue;
+    let dims = byFragment.get(a.fragmentId);
+    if (!dims) { dims = new Set(); byFragment.set(a.fragmentId, dims); }
+    dims.add(a.dimensionId);
+  }
+  return byFragment;
+}
+
+
 export async function getQualValidationTeams(projectId: string): Promise<QualTeamRow[]> {
   const db = getDb();
   const [teamRows, rows] = await Promise.all([
@@ -1649,8 +1674,150 @@ export async function getQualSample(teamId: string): Promise<QualSampleFragment[
   });
 }
 
-// ─── Kappa view ──────────────────────────────────────────────────────
+// ─── Qualitative breakdown (desglose) ────────────────────────────────
 
+/** The sign-off of a team's qualitative validation, with its frozen figures. */
+export type QualClosureInfo = {
+  closedAt: Date;
+  closedByName: string | null;
+  /** % of reviewed labels the validator changed, as frozen at closing. */
+  labelRate: number | null;
+  /** % of reviewed fragments with a correction, as frozen at closing. */
+  fragmentRate: number | null;
+  sampleSize: number;
+  reviewed: number;
+  correctedFragments: number;
+  reviewedLabels: number;
+  correctedLabels: number;
+};
+
+export type QualBreakdownRow = {
+  teamId: string; teamName: string; packageCode: string | null;
+  breakdown: QualBreakdown;
+  /** The current sign-off of this team's validation, if it has one. */
+  closure: QualClosureInfo | null;
+};
+
+export type QualBreakdownData = {
+  teams: QualBreakdownRow[];
+  /** Every team together: the final figure of the process. */
+  overall: QualBreakdown;
+  /** The most corrected dimensions of the whole project. */
+  byDimension: Array<{ dimensionId: string; name: string; corrected: number; comparable: number; pct: number }>;
+  /** Teams whose validation is already signed off. */
+  closedTeams: number;
+};
+
+/**
+ * What the qualitative validation found, per team and for the project.
+ *
+ * The numbers are recomputed from the annotations on every request, the
+ * same way the quantitative validation recomputes its own: the sample
+ * grows as the validator works, and a stored aggregate would drift.
+ * What is *not* recomputed is the sign-off: `qual_closures` freezes the
+ * figures of the moment the validation was closed.
+ */
+export async function getQualBreakdown(projectId: string): Promise<QualBreakdownData> {
+  const db = getDb();
+  const [teamRows, validationRows, dimRows, freeText] = await Promise.all([
+    getTeams(projectId),
+    db.select({ v: qualValidations, p: packages })
+      .from(qualValidations)
+      .leftJoin(packages, eq(packages.id, qualValidations.packageId))
+      .where(eq(qualValidations.projectId, projectId)),
+    db.select({ id: dimensions.id, name: dimensions.name }).from(dimensions),
+    freeTextDimensionIds(),
+  ]);
+
+  const empty = computeQualBreakdown([]);
+  const dimName = new Map(dimRows.map((d) => [d.id, d.name]));
+  if (validationRows.length === 0) {
+    return {
+      teams: teamRows.map((t) => ({
+        teamId: t.id, teamName: t.name, packageCode: null, breakdown: empty, closure: null,
+      })),
+      overall: empty, byDimension: [], closedTeams: 0,
+    };
+  }
+
+  const fragmentIds = [...new Set(validationRows.map((r) => r.v.fragmentId))];
+  const validationIds = validationRows.map((r) => r.v.id);
+  const [annotationRows, correctionRows, closureRows, userRows] = await Promise.all([
+    db.select({
+      fragmentId: annotations.fragmentId, dimensionId: annotations.dimensionId,
+      value: annotations.value, skipped: annotations.skipped,
+    }).from(annotations).where(inArray(annotations.fragmentId, fragmentIds)),
+    db.select({ validationId: qualCorrections.validationId, dimensionId: qualCorrections.dimensionId })
+      .from(qualCorrections).where(inArray(qualCorrections.validationId, validationIds)),
+    db.select({ c: qualClosures }).from(qualClosures)
+      .where(eq(qualClosures.projectId, projectId)).orderBy(desc(qualClosures.closedAt)),
+    db.select({ id: users.id, name: users.name, email: users.email }).from(users),
+  ]);
+
+  const userName = new Map(userRows.map((u) => [u.id, u.name ?? u.email]));
+
+  // Latest closure per team: a re-opened validation is certified again.
+  const closureByTeam = new Map<string, QualClosureInfo>();
+  for (const { c } of closureRows) {
+    if (closureByTeam.has(c.teamId)) continue;
+    closureByTeam.set(c.teamId, {
+      closedAt: c.closedAt,
+      closedByName: c.closedBy ? (userName.get(c.closedBy) ?? null) : null,
+      labelRate: c.labelRate, fragmentRate: c.fragmentRate,
+      sampleSize: c.sampleSize, reviewed: c.reviewed,
+      correctedFragments: c.correctedFragments,
+      reviewedLabels: c.reviewedLabels, correctedLabels: c.correctedLabels,
+    });
+  }
+
+  const shownByFragment = consensusDimensionsByFragment(annotationRows, freeText);
+  const correctedByValidation = new Map<string, string[]>();
+  for (const c of correctionRows) {
+    const list = correctedByValidation.get(c.validationId) ?? [];
+    list.push(c.dimensionId);
+    correctedByValidation.set(c.validationId, list);
+  }
+
+  const reviewsByTeam = new Map<string, QualReview[]>();
+  const allReviews: QualReview[] = [];
+  for (const { v } of validationRows) {
+    const review: QualReview = {
+      reviewed: v.status !== 'pending',
+      dimensionIds: [...(shownByFragment.get(v.fragmentId) ?? [])],
+      correctedDimensionIds: correctedByValidation.get(v.id) ?? [],
+    };
+    allReviews.push(review);
+    const list = reviewsByTeam.get(v.teamId) ?? [];
+    list.push(review);
+    reviewsByTeam.set(v.teamId, list);
+  }
+
+  const packageCodeByTeam = new Map<string, string>();
+  for (const { v, p } of validationRows) {
+    if (p && !packageCodeByTeam.has(v.teamId)) packageCodeByTeam.set(v.teamId, p.code);
+  }
+
+  const teams: QualBreakdownRow[] = teamRows.map((t) => ({
+    teamId: t.id, teamName: t.name,
+    packageCode: packageCodeByTeam.get(t.id) ?? null,
+    breakdown: computeQualBreakdown(reviewsByTeam.get(t.id) ?? []),
+    closure: closureByTeam.get(t.id) ?? null,
+  }));
+
+  const overall = computeQualBreakdown(allReviews);
+
+  return {
+    teams,
+    overall,
+    byDimension: overall.byDimension.map((d) => ({
+      ...d,
+      name: dimName.get(d.dimensionId) ?? '—',
+    })),
+    closedTeams: teams.filter((t) => t.closure !== null).length,
+  };
+}
+
+// ─── Kappa view ──────────────────────────────────────────────────────
 export type KappaData = {
   overall: number | null;
   byDimension: Array<{ name: string; kappa: number | null; comparable: number }>;
