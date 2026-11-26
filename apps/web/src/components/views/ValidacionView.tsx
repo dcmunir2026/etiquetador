@@ -264,20 +264,6 @@ export function ValidacionView({ projectId, teams, breakdown, readOnly = false }
         )}
       </div>
 
-      <div className="card" style={{ marginTop: 14, background: '#fdf6e3', border: '1px solid #e8d59a',
-                                     borderLeft: '3px solid var(--warn)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, color: '#5a4400' }}>
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ flexShrink: 0 }}>
-            <circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="12" /><line x1="12" y1="8" x2="12.01" y2="8" />
-          </svg>
-          <div>
-            <b>Decisión agregada:</b> si un equipo acumula muchas correcciones en su muestra, devuelve
-            su paquete desde <a href="/validacion-cuantitativa" style={{ color: '#5a4400', fontWeight: 600 }}>
-            validación cuantitativa</a> para una nueva ronda de etiquetado.
-          </div>
-        </div>
-      </div>
-
       {openTeam && (
         <Modal title="Validación cualitativa" subtitle={openTeam.teamName}
                right={sample ? `Fragmento ${index + 1} de ${sample.length}` : '—'}
