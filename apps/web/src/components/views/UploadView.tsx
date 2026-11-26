@@ -2,8 +2,11 @@
 
 import { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ingestCorpus, ingestPrefragmented, ingestPrefragmentedCsv } from '@/app/actions/workflow';
+import {
+  deleteCorpusUpload, ingestCorpus, ingestPrefragmented, ingestPrefragmentedCsv,
+} from '@/app/actions/workflow';
 import { columnLetter, guessMapping, parseDelimited, type ParsedTable } from '@/lib/csv';
+import type { UploadRow } from '@/lib/queries';
 import {
   csvLooksPrefragmented, groupPrefragmented, parsePrefragmented, parsePrefragmentedCsv,
   prefragmentedStats,
@@ -11,11 +14,6 @@ import {
 } from '@/lib/prefragmented';
 import { Kpi, ago, num } from './shared';
 
-type Upload = {
-  id: string; filename: string; sheetName: string | null; rowCount: number;
-  uniqueCount: number; duplicateCount: number; avgTokens: number;
-  fragmentablePct: number; status: string; createdAt: Date;
-};
 type Config = { id: string; name: string; unit: string; maxChunkSize: number; overlap: number };
 
 /** A pre-fragmented file (JSON or CSV), parsed and summarised for the preview. */
@@ -30,9 +28,9 @@ type JsonCorpus = {
 
 /** Corpus entry point (H1): parse, map columns, dedupe and segment. */
 export function UploadView({
-  projectId, uploads, configs,
+  projectId, uploads, configs, readOnly = false,
 }: {
-  projectId: string; uploads: Upload[]; configs: Config[];
+  projectId: string; uploads: UploadRow[]; configs: Config[]; readOnly?: boolean;
 }) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -45,6 +43,9 @@ export function UploadView({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<UploadRow | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
 
   function reset() {
     setFile(null); setTable(null); setJson(null);
@@ -374,10 +375,20 @@ export function UploadView({
 
       <div className="card" style={{ marginTop: 16 }}>
         <h3>Cargas anteriores <span className="count">{uploads.length}</span></h3>
+        {deleteError && (
+          <div style={{ marginBottom: 12, padding: '11px 13px', background: '#fbe6e6',
+                        borderLeft: '3px solid var(--bad)', borderRadius: '0 7px 7px 0',
+                        fontSize: 12.5, color: '#5a2222' }}>{deleteError}</div>
+        )}
+        {deleteNotice && (
+          <div style={{ marginBottom: 12, padding: '11px 13px', background: '#e6f4ec',
+                        borderLeft: '3px solid var(--ok)', borderRadius: '0 7px 7px 0',
+                        fontSize: 12.5, color: '#1c6e3a' }}>{deleteNotice}</div>
+        )}
         <table>
           <thead>
             <tr><th>Archivo</th><th>Filas</th><th>Únicas</th><th>Duplicados</th>
-                <th>Tokens medios</th><th>% fragmentado</th><th>Fecha</th></tr>
+                <th>Tokens medios</th><th>% fragmentado</th><th>Fecha</th><th /></tr>
           </thead>
           <tbody>
             {uploads.map((u) => (
@@ -389,15 +400,168 @@ export function UploadView({
                 <td>{u.avgTokens}</td>
                 <td>{u.fragmentablePct}%</td>
                 <td><small style={{ color: 'var(--ink-3)' }}>{ago(u.createdAt)}</small></td>
+                <td style={{ whiteSpace: 'nowrap' }}>
+                  {/* El tooltip va en el envoltorio: un botón deshabilitado
+                      no muestra el `title` en la mayoría de navegadores. */}
+                  <span title={lockedReason(u) ?? (readOnly
+                    ? 'Tu rol en este proyecto no permite eliminar cargas'
+                    : `Eliminar ${u.filename}`)}>
+                    <button
+                      type="button"
+                      className="btn-mini"
+                      disabled={readOnly || !u.deletable}
+                      aria-label={`Eliminar ${u.filename}`}
+                      style={u.deletable && !readOnly
+                        ? { color: 'var(--bad)' }
+                        : { color: 'var(--ink-3)', opacity: 0.55, cursor: 'not-allowed' }}
+                      onClick={() => { setDeleting(u); setDeleteError(null); }}
+                    >
+                      Eliminar
+                    </button>
+                  </span>
+                </td>
               </tr>
             ))}
             {uploads.length === 0 && (
-              <tr><td colSpan={7} style={{ padding: 24, textAlign: 'center', color: 'var(--ink-3)' }}>
+              <tr><td colSpan={8} style={{ padding: 24, textAlign: 'center', color: 'var(--ink-3)' }}>
                 Todavía no se ha cargado ningún corpus.
               </td></tr>
             )}
           </tbody>
         </table>
+        <p style={{ margin: '12px 0 0', fontSize: 12, color: 'var(--ink-3)' }}>
+          Una carga se puede eliminar mientras su corpus no esté asignado a ningún paquete ni tenga
+          anotaciones registradas. En cuanto los fragmentos llegan a un anotador, la carga queda
+          bloqueada para no perder el trabajo ya hecho.
+        </p>
+      </div>
+
+      {deleting && (
+        <DeleteUploadDialog
+          upload={deleting}
+          onClose={() => setDeleting(null)}
+          onDone={(message) => {
+            setDeleting(null);
+            setDeleteError(null);
+            setDeleteNotice(message);
+            router.refresh();
+          }}
+          onError={(message) => setDeleteError(message)}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Why a load cannot be deleted — null when it can.
+ *
+ * The button stays enabled or not depending on this, and the tooltip
+ * says which of the two reasons applies: the corpus was handed out, or
+ * somebody already annotated it.
+ */
+function lockedReason(u: UploadRow): string | null {
+  if (u.assignedPackages.length > 0) {
+    // Una carga dividida puede quedar repartida en decenas de paquetes:
+    // se enseñan los primeros y el resto va resumido.
+    const shown = u.assignedPackages.slice(0, 3).join(', ');
+    const rest = u.assignedPackages.length - 3;
+    return `No se puede eliminar: ya está asignado en ${shown}` +
+      (rest > 0 ? ` y ${num(rest)} paquetes más` : '');
+  }
+  if (u.annotations > 0) {
+    return `No se puede eliminar: sus fragmentos ya tienen ${num(u.annotations)} anotaciones`;
+  }
+  return null;
+}
+
+/**
+ * Confirmation dialog for deleting a corpus load.
+ *
+ * The button stays disabled until the user retypes the file name exactly:
+ * the name is short, unique within the list and already on screen, so it
+ * is a comfortable "are you sure" check. The server re-checks the
+ * assignment state before deleting anything — the dialog is a courtesy,
+ * not the guard.
+ */
+function DeleteUploadDialog({ upload, onClose, onDone, onError }: {
+  upload: UploadRow;
+  onClose: () => void;
+  onDone: (message: string) => void;
+  onError: (message: string) => void;
+}) {
+  const [typed, setTyped] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const matches = typed.trim() === upload.filename;
+
+  async function confirm() {
+    if (!matches) return;
+    setBusy(true);
+    setError(null);
+    const res = await deleteCorpusUpload(upload.id);
+    setBusy(false);
+    // The server has the last word: a load can be locked between the page
+    // being drawn and the button being pressed.
+    if (!res.ok) { setError(res.error); onError(res.error); return; }
+    onDone(`Carga «${upload.filename}» eliminada.`);
+  }
+
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(20,23,30,0.45)', zIndex: 60,
+                  backdropFilter: 'blur(2px)', overflowY: 'auto' }}>
+      <div className="picker-card" style={{ marginTop: 80, textAlign: 'left', maxWidth: 520 }}>
+        <h2 style={{ textAlign: 'center' }}>Eliminar carga</h2>
+        <p className="lead" style={{ textAlign: 'center' }}>
+          Esta acción es <b>permanente</b> y no se puede deshacer.
+        </p>
+
+        <div style={{ background: '#fdecea', border: '1px solid #f5c2c0', borderLeft: '3px solid #c0392b',
+                      padding: '12px 14px', borderRadius: '0 6px 6px 0', marginBottom: 14,
+                      fontSize: 13, color: '#7b1f1a' }}>
+          Vas a eliminar la carga <b>{upload.filename}</b> ({num(upload.rowCount)} filas,
+          {' '}{num(upload.uniqueCount)} únicas).
+          <br /><br />
+          Los fragmentos que generó se borran del proyecto y la carga desaparece del listado.
+          Solo se pueden borrar cargas que aún no han llegado a ningún anotador, así que
+          no se pierde trabajo ya hecho.
+        </div>
+
+        <div className="wiz-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+          <label>
+            Para confirmar, escribe el nombre del archivo: <code>{upload.filename}</code>
+          </label>
+          <input
+            type="text"
+            value={typed}
+            onChange={(e) => { setTyped(e.target.value); setError(null); }}
+            placeholder={upload.filename}
+            autoFocus
+            autoComplete="off"
+            spellCheck={false}
+          />
+        </div>
+
+        {error && (
+          <div style={{ fontSize: 12.5, color: 'var(--bad)', marginTop: 10 }}>{error}</div>
+        )}
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 16,
+                      paddingTop: 14, borderTop: '1px solid var(--line-soft)' }}>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            Cancelar
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={confirm}
+            disabled={!matches || busy}
+            style={{ background: matches ? 'var(--bad)' : undefined, borderColor: matches ? 'var(--bad)' : undefined }}
+          >
+            {busy ? 'Eliminando…' : 'Eliminar carga'}
+          </button>
+        </div>
       </div>
     </div>
   );

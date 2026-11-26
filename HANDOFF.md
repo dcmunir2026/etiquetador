@@ -270,7 +270,7 @@ La navegación es una sola página con `?view=`; el enrutado de datos vive en
 | Vista | Lee de BD | Escribe |
 |---|---|---|
 | `dashboard` | ✅ proyectos, avance, Kappa | ✅ crear proyecto (Topbar) |
-| `upload` | ✅ cargas previas | ✅ CSV/TSV → fragmentos segmentados |
+| `upload` | ✅ cargas previas | ✅ CSV/TSV → fragmentos segmentados; eliminar carga mientras no esté asignada |
 | `taxonomies` (Dimensiones) | ✅ | ✅ wizard 5 pasos, archivar/restaurar |
 | `taxonomy-groups` (Taxonomías) | ✅ | ✅ crear, editar dimensiones, archivar |
 | `dimensions` (Taxonomías del proyecto) | ✅ | ✅ asignar/desasignar |

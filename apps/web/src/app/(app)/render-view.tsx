@@ -97,7 +97,7 @@ export async function renderView(view: string, searchParams: ViewSearchParams = 
         getUploads(projectId),
         getSegmentationConfigs(projectId),
       ]);
-      return <UploadView projectId={projectId} uploads={uploads} configs={configs} />;
+      return <UploadView projectId={projectId} uploads={uploads} configs={configs} readOnly={readOnly} />;
     }
 
     case 'taxonomies': {

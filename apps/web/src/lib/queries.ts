@@ -56,6 +56,7 @@ import { computeDiscrepancies, fleissKappa, type RatingRow } from './metrics';
 import {
   buildTeamComparison, type ComparisonRow, type DimensionComparison,
 } from './teamComparison';
+import { isUploadDeletable, lockedUploadPackages } from './uploads';
 
 // ─── Catalogue ───────────────────────────────────────────────────────
 
@@ -1682,11 +1683,89 @@ export async function getKappaData(projectId: string): Promise<KappaData> {
 
 // ─── Upload & segmentation ───────────────────────────────────────────
 
-export async function getUploads(projectId: string) {
+export type UploadRow = typeof corpusUploads.$inferSelect & {
+  /** Packages that already hold fragments of this upload. */
+  assignedPackages: string[];
+  /** Annotations already recorded on its fragments. */
+  annotations: number;
+  /** True while nothing of this upload has been handed out yet. */
+  deletable: boolean;
+};
+
+/**
+ * The corpus loads of a project, newest first, each with the state that
+ * decides whether it can still be deleted.
+ *
+ * A load is deletable while none of its fragments sits in a package that
+ * has been assigned — that is the guard behind the "Eliminar" button, so
+ * the list can say *why* a load is locked instead of just greying out.
+ */
+export async function getUploads(projectId: string): Promise<UploadRow[]> {
   const db = getDb();
-  return db.select().from(corpusUploads)
+  const uploads = await db.select().from(corpusUploads)
     .where(eq(corpusUploads.projectId, projectId))
     .orderBy(desc(corpusUploads.createdAt));
+  if (uploads.length === 0) return [];
+
+  const held = await db.select({
+    uploadId: fragments.uploadId,
+    packageId: packages.id,
+    code: packages.code,
+    status: packages.status,
+  })
+    .from(packageFragments)
+    .innerJoin(fragments, eq(fragments.id, packageFragments.fragmentId))
+    .innerJoin(packages, eq(packages.id, packageFragments.packageId))
+    .where(eq(fragments.projectId, projectId))
+    .groupBy(fragments.uploadId, packages.id, packages.code, packages.status);
+
+  // Assignments counted per package on their own query: joining them in
+  // would multiply them by the number of fragments the package holds.
+  const assignments = held.length
+    ? await db.select({ packageId: packageAssignments.packageId, c: count() })
+        .from(packageAssignments)
+        .where(inArray(packageAssignments.packageId, held.map((h) => h.packageId)))
+        .groupBy(packageAssignments.packageId)
+    : [];
+  const assignedBy = new Map<string, number>(
+    assignments.map((a): [string, number] => [a.packageId, a.c]),
+  );
+
+  // Anotaciones ya registradas sobre los fragmentos de cada carga: un
+  // paquete desasignado conserva las suyas, así que también bloquean.
+  const annotated = await db.select({ uploadId: fragments.uploadId, c: count() })
+    .from(annotations)
+    .innerJoin(fragments, eq(fragments.id, annotations.fragmentId))
+    .where(eq(fragments.projectId, projectId))
+    .groupBy(fragments.uploadId);
+  const annotationsByUpload = new Map<string, number>(
+    annotated.map((a): [string, number] => [a.uploadId ?? '', a.c]),
+  );
+
+  const byUpload = new Map<string, typeof held>();
+  for (const h of held) {
+    if (!h.uploadId) continue;
+    const list = byUpload.get(h.uploadId);
+    if (list) list.push(h);
+    else byUpload.set(h.uploadId, [h]);
+  }
+
+  return uploads.map((u) => {
+    const list = byUpload.get(u.id) ?? [];
+    const heldPackages = list.map((h) => ({
+      code: h.code,
+      status: h.status,
+      assignments: assignedBy.get(h.packageId) ?? 0,
+    }));
+    const locked = lockedUploadPackages(heldPackages);
+    const annotationCount = annotationsByUpload.get(u.id) ?? 0;
+    return {
+      ...u,
+      assignedPackages: locked.map((h) => h.code),
+      annotations: annotationCount,
+      deletable: isUploadDeletable({ packages: heldPackages, annotations: annotationCount }),
+    };
+  });
 }
 
 export async function getSegmentationConfigs(projectId: string) {

@@ -25,6 +25,7 @@ import { segTokenize, segSlice, segCount } from '@/lib/segmentation';
 import {
   groupPrefragmented, prefragmentedStats, MAX_PREFRAGMENTED, type PrefragmentedPiece,
 } from '@/lib/prefragmented';
+import { isUploadDeletable, lockedUploadPackages } from '@/lib/uploads';
 
 export type ActionResult = { ok: true; id?: string } | { ok: false; error: string };
 
@@ -312,6 +313,116 @@ async function ingestPrefragmentedImpl(input: {
   });
   revalidatePath('/', 'layout');
   return { ok: true, id: upload.id };
+}
+
+// ─── Corpus upload removal ───────────────────────────────────────────
+
+/**
+ * Delete a corpus upload and the fragments it produced.
+ *
+ * A load is only removable while it is still "virgin": the moment one of
+ * its fragments ends up in a package that has been handed to somebody,
+ * the upload is locked. The annotations hang off those fragments, so
+ * deleting them would throw away real work — the fix for a mistaken
+ * upload is to remove it *before* it reaches the annotators.
+ *
+ * The rule is re-checked here on every call: the button in the list is a
+ * hint, this function is the gate.
+ */
+export async function deleteCorpusUpload(uploadId: string): Promise<ActionResult> {
+  const gate = await authorize('upload');
+  if (!gate.ok) return { ok: false, error: gate.error };
+  if (!uploadId) return { ok: false, error: 'Falta la carga a eliminar.' };
+
+  const db = getDb();
+  const [upload] = await db.select().from(corpusUploads)
+    .where(eq(corpusUploads.id, uploadId)).limit(1);
+  if (!upload) return { ok: false, error: 'Carga no encontrada.' };
+
+  // Defense in depth: the `upload` permission is scoped to the *active*
+  // project via the cookie, but a stale cookie could still point at a
+  // project the user no longer administers.
+  const { getActiveProjectId } = await import('@/lib/session');
+  const activeId = await getActiveProjectId();
+  if (activeId && upload.projectId !== activeId) {
+    return { ok: false, error: 'Esta carga no pertenece al proyecto activo.' };
+  }
+
+  const [fragmentCount] = await db.select({ c: count() }).from(fragments)
+    .where(eq(fragments.uploadId, uploadId));
+
+  // Packages that already hold fragments of this upload. A package counts
+  // as handed out as soon as it has assignments or has left the 'draft'
+  // state — that is when the fragments stop being a pending load.
+  const held = await db.select({ id: packages.id, code: packages.code, status: packages.status })
+    .from(packageFragments)
+    .innerJoin(fragments, eq(fragments.id, packageFragments.fragmentId))
+    .innerJoin(packages, eq(packages.id, packageFragments.packageId))
+    .where(eq(fragments.uploadId, uploadId))
+    .groupBy(packages.id, packages.code, packages.status);
+
+  // Assignments counted on their own query: joining them in would
+  // multiply them by the number of fragments the package holds.
+  const assignments = held.length
+    ? await db.select({ packageId: packageAssignments.packageId, c: count() })
+        .from(packageAssignments)
+        .where(inArray(packageAssignments.packageId, held.map((h) => h.id)))
+        .groupBy(packageAssignments.packageId)
+    : [];
+  const assignedBy = new Map<string, number>(
+    assignments.map((a): [string, number] => [a.packageId, a.c]),
+  );
+
+  const heldPackages = held.map((h) => ({
+    code: h.code,
+    status: h.status,
+    assignments: assignedBy.get(h.id) ?? 0,
+  }));
+
+  // Anotaciones ya registradas sobre sus fragmentos. Desasignar un
+  // paquete las conserva, así que también bloquean el borrado.
+  const annotated = await db.select({ c: count() })
+    .from(annotations)
+    .innerJoin(fragments, eq(fragments.id, annotations.fragmentId))
+    .where(eq(fragments.uploadId, uploadId));
+  const annotationCount = annotated[0]?.c ?? 0;
+
+  const locked = lockedUploadPackages(heldPackages);
+  if (!isUploadDeletable({ packages: heldPackages, annotations: annotationCount })) {
+    if (locked.length > 0) {
+      return {
+        ok: false,
+        error: `No se puede eliminar: el corpus ya está asignado en ${locked.map((l) => l.code).join(', ')}. ` +
+          'Desasigna ese paquete antes de borrar la carga.',
+      };
+    }
+    return {
+      ok: false,
+      error: `No se puede eliminar: sus fragmentos ya tienen ${annotationCount} anotaciones registradas.`,
+    };
+  }
+
+  await db.transaction(async (tx) => {
+    // The fragments go first: they carry the annotations and the package
+    // links, and the upload row points at them.
+    await tx.delete(fragments).where(eq(fragments.uploadId, uploadId));
+    await tx.delete(corpusUploads).where(eq(corpusUploads.id, uploadId));
+
+    // A package left with no fragments is just an empty shell in the
+    // split view — drop it so the package list stays honest.
+    for (const h of held) {
+      const [left] = await tx.select({ c: count() }).from(packageFragments)
+        .where(eq(packageFragments.packageId, h.id));
+      if (!left || left.c === 0) await tx.delete(packages).where(eq(packages.id, h.id));
+    }
+  });
+
+  await audit('corpus.upload.delete', 'corpus_upload', upload.id, upload.projectId, {
+    filename: upload.filename,
+    fragments: fragmentCount?.c ?? 0,
+  });
+  revalidatePath('/', 'layout');
+  return { ok: true, id: uploadId };
 }
 
 // ─── Dimension order (dependency graph) ──────────────────────────────
