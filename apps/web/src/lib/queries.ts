@@ -8,7 +8,7 @@
 
 import { and, asc, count, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
-import { DEFAULT_THRESHOLD, getProjectThreshold } from './threshold';
+import { DEFAULT_QUAL_THRESHOLD, DEFAULT_THRESHOLD, getProjectThreshold } from './threshold';
 
 /**
  * Status priority for the annotator's queue. Lower number = picked first.
@@ -616,14 +616,17 @@ export type ProjectSettings = {
   status: 'active' | 'archived';
   /** Project-wide discrepancy threshold (fraction, e.g. 0.12 = 12%). */
   discrepancyThreshold: number;
+  /** Qualitative counterpart (fraction, e.g. 0.12 = 12%). */
+  qualDiscrepancyThreshold: number;
 };
 
 /**
  * Load the per-project settings for the new "Ajustes del proyecto"
- * view. The discrepancy threshold is read here (not via getProjectThreshold)
- * so the view can show the value *and* persist edits without two round
- * trips; both paths go through the same `projects.discrepancy_threshold`
- * column.
+ * view. The discrepancy thresholds are read here (not via
+ * getProjectThreshold) so the view can show the values *and* persist
+ * edits without two round trips; both paths go through the same
+ * `projects.discrepancy_threshold` and `projects.qual_discrepancy_threshold`
+ * columns.
  */
 export async function getProjectSettings(projectId: string): Promise<ProjectSettings | null> {
   const db = getDb();
@@ -634,10 +637,12 @@ export async function getProjectSettings(projectId: string): Promise<ProjectSett
     description: projects.description,
     status: projects.status,
     threshold: projects.discrepancyThreshold,
+    qualThreshold: projects.qualDiscrepancyThreshold,
   }).from(projects).where(eq(projects.id, projectId)).limit(1);
   const row = rows[0];
   if (!row) return null;
   const t = typeof row.threshold === 'string' ? Number(row.threshold) : row.threshold;
+  const q = typeof row.qualThreshold === 'string' ? Number(row.qualThreshold) : row.qualThreshold;
   return {
     id: row.id,
     name: row.name,
@@ -645,6 +650,7 @@ export async function getProjectSettings(projectId: string): Promise<ProjectSett
     description: row.description,
     status: row.status as ProjectSettings['status'],
     discrepancyThreshold: Number.isFinite(t) && t > 0 && t < 1 ? t : DEFAULT_THRESHOLD,
+    qualDiscrepancyThreshold: Number.isFinite(q) && q > 0 && q < 1 ? q : DEFAULT_QUAL_THRESHOLD,
   };
 }
 

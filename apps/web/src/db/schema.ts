@@ -116,6 +116,15 @@ export const projects = pgTable(
     updatedAt: timestamp('updated_at', { mode: 'date' }).notNull().defaultNow(),
     discrepancyThreshold: numeric('discrepancy_threshold', { precision: 4, scale: 3 })
       .notNull().default('0.12'),
+    /**
+     * Umbral de la validación cualitativa: porcentaje de etiquetas del
+     * 10 % revisado que el validador puede corregir sin pasarse. El
+     * cuantitativo (`discrepancy_threshold`) mide desacuerdos entre
+     * anotadores; éste mide errores de criterio que el validador
+     * detecta sobre el consenso del equipo.
+     */
+    qualDiscrepancyThreshold: numeric('qual_discrepancy_threshold', { precision: 4, scale: 3 })
+      .notNull().default('0.12'),
   },
   (t) => ({
     slugUnique: uniqueIndex('projects_slug_unique').on(t.slug),

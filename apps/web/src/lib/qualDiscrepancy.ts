@@ -114,6 +114,18 @@ export function computeQualBreakdown(reviews: QualReview[]): QualBreakdown {
 }
 
 /**
+ * Does a team's discrepancy go over the threshold the project admits?
+ *
+ * The comparison is the same one the quantitative validation applies to
+ * its error rate: at the threshold the team is already over it. A rate
+ * that could not be computed (no sample reviewed yet) is never over.
+ */
+export function exceedsQualThreshold(rate: number | null, threshold: number): boolean {
+  if (rate === null || !Number.isFinite(rate)) return false;
+  return rate >= threshold;
+}
+
+/**
  * Can this validation be closed (signed off)?
  *
  * Closing means "the 10% has been reviewed": a sample with fragments

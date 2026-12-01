@@ -5,6 +5,7 @@ import { projects } from '@/db/schema';
 import { eq } from 'drizzle-orm';
 import { canReadForRoles, canWriteForRoles } from '@/lib/permissions';
 import { previewBaseUrl } from '@/lib/preview';
+import { getProjectQualThreshold } from '@/lib/threshold';
 import { REQUIRES_PROJECT } from '@/lib/views';
 import {
   getDashboard, getDimensionCatalog, getFragmentSample, getKappaData, getMirrorComparison,
@@ -263,12 +264,14 @@ export async function renderView(view: string, searchParams: ViewSearchParams = 
     }
 
     case 'validacion': {
-      const [teams, breakdown] = await Promise.all([
+      const [teams, breakdown, qualThreshold] = await Promise.all([
         getQualValidationTeams(projectId),
         getQualBreakdown(projectId),
+        getProjectQualThreshold(projectId),
       ]);
       return (
-        <ValidacionView projectId={projectId} teams={teams} breakdown={breakdown} readOnly={readOnly} />
+        <ValidacionView projectId={projectId} teams={teams} breakdown={breakdown}
+                        qualThreshold={qualThreshold} readOnly={readOnly} />
       );
     }
 

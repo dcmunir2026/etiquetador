@@ -152,6 +152,13 @@ que costaron entenderse y conviene no revertir:
   distintos, hunde el acuerdo esperado por azar y devuelve un valor
   artificialmente alto (medimos 0,98 donde las dimensiones individuales
   estaban entre 0,30 y 0,82).
+- **Cada validación tiene su propio umbral.** El cuantitativo
+  (`projects.discrepancy_threshold`) mide desacuerdos entre anotadores y
+  decide si un paquete se devuelve; el cualitativo
+  (`projects.qual_discrepancy_threshold`) mide las etiquetas que el
+  validador corrige sobre el 10% revisado y sólo avisa y marca: la
+  decisión de devolver un paquete sigue siendo humana, y no hay botón
+  de devolución en la pantalla cualitativa.
 
 ## 6. Convenciones y patrones establecidos
 

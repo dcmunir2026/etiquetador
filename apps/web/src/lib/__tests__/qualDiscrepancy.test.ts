@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { canCloseQualValidation, computeQualBreakdown } from '../qualDiscrepancy';
+import {
+  canCloseQualValidation, computeQualBreakdown, exceedsQualThreshold,
+} from '../qualDiscrepancy';
 
 const review = (o: Partial<Parameters<typeof computeQualBreakdown>[0][number]> = {}) => ({
   reviewed: true,
@@ -63,8 +65,25 @@ describe('desglose de la validación cualitativa', () => {
   });
 });
 
-describe('cierre de la validación cualitativa', () => {
-  it('no deja cerrar sin muestra', () => {
+describe('umbral de discrepancia cualitativa', () => {
+  it('no marca un equipo que no tiene tasa calculada', () => {
+    expect(exceedsQualThreshold(null, 0.12)).toBe(false);
+  });
+
+  it('no marca un equipo por debajo del umbral', () => {
+    expect(exceedsQualThreshold(0.08, 0.12)).toBe(false);
+  });
+
+  it('marca un equipo en el umbral, como hace la validación cuantitativa', () => {
+    expect(exceedsQualThreshold(0.12, 0.12)).toBe(true);
+  });
+
+  it('marca un equipo por encima del umbral', () => {
+    expect(exceedsQualThreshold(0.31, 0.12)).toBe(true);
+  });
+});
+
+describe('cierre de la validación cualitativa', () => {  it('no deja cerrar sin muestra', () => {
     const r = canCloseQualValidation({ sample: 0, reviewed: 0 });
     expect(r.ok).toBe(false);
     expect(r.error).toContain('muestra');

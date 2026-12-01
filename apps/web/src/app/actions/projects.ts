@@ -16,7 +16,7 @@ import { revalidatePath } from 'next/cache';
 import { getDb } from '@/db/client';
 import { auditLog, projectMembers, projects } from '@/db/schema';
 import { ACTIVE_PROJECT_COOKIE, authorize, requireUser } from '@/lib/session';
-import { DEFAULT_THRESHOLD } from '@/lib/threshold';
+import { DEFAULT_QUAL_THRESHOLD, DEFAULT_THRESHOLD } from '@/lib/threshold';
 
 export type ActionResult = { ok: true; id?: string } | { ok: false; error: string };
 
@@ -221,6 +221,59 @@ export async function updateProjectThreshold(
     targetId: projectId,
     metadata: JSON.stringify({
       from: prev.v ?? DEFAULT_THRESHOLD,
+      to: fraction,
+    }),
+  });
+
+  revalidatePath('/', 'layout');
+  return { ok: true, id: projectId };
+}
+
+/**
+ * Update the per-project qualitative discrepancy threshold (percentage 1–99).
+ *
+ * The qualitative counterpart of `updateProjectThreshold`: the share of
+ * corrected labels in the 10% review that the project admits before the
+ * team is flagged. It is gated on the `validacion` matrix entry — the
+ * roles that run the qualitative validation — so each validation has one
+ * threshold and one set of people who can move it.
+ *
+ * Like the quantitative one, it takes a percentage (12 = 12%) and stores
+ * the fraction, and it rejects 0 and 100: 0 would flag every team, 100
+ * would silently admit everything.
+ */
+export async function updateProjectQualThreshold(
+  projectId: string,
+  percent: number,
+): Promise<ActionResult> {
+  const gate = await authorize('validacion', projectId);
+  if (!gate.ok) return { ok: false, error: gate.error };
+
+  if (!projectId) return { ok: false, error: 'Falta el proyecto.' };
+  if (!Number.isFinite(percent) || percent <= 0 || percent >= 100) {
+    return { ok: false, error: 'El umbral debe estar entre 1 y 99%.' };
+  }
+
+  const db = getDb();
+  const user = await requireUser();
+
+  const fraction = percent / 100;
+  const [prev] = await db.select({ v: projects.qualDiscrepancyThreshold })
+    .from(projects).where(eq(projects.id, projectId)).limit(1);
+  if (!prev) return { ok: false, error: 'El proyecto ya no existe.' };
+
+  await db.update(projects)
+    .set({ qualDiscrepancyThreshold: fraction.toFixed(3) })
+    .where(eq(projects.id, projectId));
+
+  await db.insert(auditLog).values({
+    actorId: user.id,
+    projectId,
+    action: 'project.update_qual_threshold',
+    targetType: 'project',
+    targetId: projectId,
+    metadata: JSON.stringify({
+      from: prev.v ?? DEFAULT_QUAL_THRESHOLD,
       to: fraction,
     }),
   });

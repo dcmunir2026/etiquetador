@@ -7,6 +7,17 @@ import { projects } from '@/db/schema';
 export const DEFAULT_THRESHOLD = 0.12;
 
 /**
+ * Same default for the qualitative threshold.
+ *
+ * The two thresholds measure different things and are not comparable in
+ * scale — the quantitative one counts any disagreement between
+ * annotators, the qualitative one counts the labels the validator
+ * actually had to fix — but they start from the same number so the
+ * settings screen does not open with two different values in it.
+ */
+export const DEFAULT_QUAL_THRESHOLD = 0.12;
+
+/**
  * Project-wide rating disagreement threshold above which a package is
  * returned to the team.
  *
@@ -25,4 +36,22 @@ export async function getProjectThreshold(projectId: string): Promise<number> {
   if (raw === null || raw === undefined) return DEFAULT_THRESHOLD;
   const n = typeof raw === 'string' ? Number(raw) : Number(raw);
   return Number.isFinite(n) && n > 0 && n < 1 ? n : DEFAULT_THRESHOLD;
+}
+
+/**
+ * The qualitative counterpart: the share of corrected labels in the 10%
+ * review that the project admits before the team is flagged.
+ *
+ * Same reading rules as the quantitative threshold — a value outside
+ * (0, 1) is not trusted and falls back to the default.
+ */
+export async function getProjectQualThreshold(projectId: string): Promise<number> {
+  if (!projectId) return DEFAULT_QUAL_THRESHOLD;
+  const db = getDb();
+  const rows = await db.select({ v: projects.qualDiscrepancyThreshold })
+    .from(projects).where(eq(projects.id, projectId)).limit(1);
+  const raw = rows[0]?.v;
+  if (raw === null || raw === undefined) return DEFAULT_QUAL_THRESHOLD;
+  const n = typeof raw === 'string' ? Number(raw) : Number(raw);
+  return Number.isFinite(n) && n > 0 && n < 1 ? n : DEFAULT_QUAL_THRESHOLD;
 }

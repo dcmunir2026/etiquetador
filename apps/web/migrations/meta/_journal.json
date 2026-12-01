@@ -36,6 +36,13 @@
       "when": 1793000000000,
       "tag": "0004_qual_closures",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1794000000000,
+      "tag": "0005_qual_threshold",
+      "breakpoints": true
     }
   ]
 }

@@ -9,7 +9,7 @@ import { loadQualSample } from '@/app/actions/reads';
 import {
   approveQualFragment, buildQualSample, closeQualValidation, correctQualFragment,
 } from '@/app/actions/workflow';
-import { canCloseQualValidation } from '@/lib/qualDiscrepancy';
+import { canCloseQualValidation, exceedsQualThreshold } from '@/lib/qualDiscrepancy';
 import { BenchRow, EmptyState, Kpi, Progress, ago, num, pct } from './shared';
 import { Modal } from './TeamDiscrepanciesView';
 
@@ -20,8 +20,10 @@ const STATUS_STYLE: Record<string, { label: string; bg: string; txt: string; dot
 };
 
 /** Qualitative review: a sample per team, approved or corrected label by label. */
-export function ValidacionView({ projectId, teams, breakdown, readOnly = false }: {
-  projectId: string; teams: QualTeamRow[]; breakdown: QualBreakdownData; readOnly?: boolean;
+export function ValidacionView({ projectId, teams, breakdown, qualThreshold, readOnly = false }: {
+  projectId: string; teams: QualTeamRow[]; breakdown: QualBreakdownData;
+  /** Umbral de discrepancia cualitativa del proyecto (fracción). */
+  qualThreshold: number; readOnly?: boolean;
 }) {
   const router = useRouter();
   const [query, setQuery] = useState('');
@@ -142,6 +144,7 @@ export function ValidacionView({ projectId, teams, breakdown, readOnly = false }
               const bd = breakdownByTeam.get(t.teamId);
               const b = bd?.breakdown;
               const canClose = b ? canCloseQualValidation(b).ok : false;
+              const over = b ? exceedsQualThreshold(b.labelRate, qualThreshold) : false;
               return (
                 <tr key={t.teamId}>
                   <td>
@@ -167,7 +170,22 @@ export function ValidacionView({ projectId, teams, breakdown, readOnly = false }
                   <td>
                     {b && b.reviewedLabels > 0 ? (
                       <>
-                        <b style={{ fontSize: 13 }}>{pct(b.labelRate ?? 0, 1)}</b><br />
+                        <b style={{
+                          fontSize: 13,
+                          color: over ? 'var(--bad)' : 'var(--ink-1)',
+                        }}>
+                          {pct(b.labelRate ?? 0, 1)}
+                        </b>
+                        {over && (
+                          <>
+                            {' '}
+                            <span className="tag status-blocked" style={{ fontSize: 10.5 }}>
+                              <span className="dot" style={{ background: 'var(--bad)' }} />
+                              Supera el umbral
+                            </span>
+                          </>
+                        )}
+                        <br />
                         <small style={{ color: 'var(--ink-3)' }}>
                           {num(b.correctedLabels)}/{num(b.reviewedLabels)} etiquetas
                           {b.fragmentRate !== null && ` · ${pct(b.fragmentRate)} de los fragmentos`}
@@ -232,7 +250,8 @@ export function ValidacionView({ projectId, teams, breakdown, readOnly = false }
           <>
             <div className="grid g-4" style={{ marginBottom: 16 }}>
               <Kpi label="Discrepancia detectada" value={pct(overall.labelRate ?? 0, 1)}
-                   tone={(overall.labelRate ?? 0) > 0 ? 'warn' : 'ok'}
+                   tone={exceedsQualThreshold(overall.labelRate, qualThreshold) ? 'bad'
+                     : (overall.labelRate ?? 0) > 0 ? 'warn' : 'ok'}
                    delta={`${num(overall.correctedLabels)} de ${num(overall.reviewedLabels)} etiquetas`} />
               <Kpi label="Fragmentos corregidos" value={pct(overall.fragmentRate ?? 0, 1)}
                    delta={`${num(overall.correctedFragments)} de ${num(overall.reviewed)} revisados`} />
@@ -258,7 +277,9 @@ export function ValidacionView({ projectId, teams, breakdown, readOnly = false }
               La <b>discrepancia detectada</b> es el porcentaje de etiquetas (fragmento × dimensión)
               del 10% revisado que el validador tuvo que corregir: la misma unidad que la tasa de
               error de la <a href="/validacion-cuantitativa" style={{ color: 'var(--primary-2)' }}>
-              validación cuantitativa</a>, para poder leerlas una junto a otra.
+              validación cuantitativa</a>, para poder leerlas una junto a otra. El umbral
+              cualitativo del proyecto es <b>{pct(qualThreshold)}</b>
+              {' '}(<a href="/proyecto/ajustes" style={{ color: 'var(--primary-2)' }}>ajustes</a>).
             </div>
           </>
         )}
@@ -341,6 +362,7 @@ export function ValidacionView({ projectId, teams, breakdown, readOnly = false }
         <CloseQualValidationDialog
           projectId={projectId}
           team={closing}
+          qualThreshold={qualThreshold}
           onClose={() => setClosing(null)}
           onDone={(message) => { setClosing(null); setNotice(message); router.refresh(); }}
         />
@@ -357,9 +379,11 @@ export function ValidacionView({ projectId, teams, breakdown, readOnly = false }
  * shows those figures before committing, because they are what gets
  * recorded.
  */
-function CloseQualValidationDialog({ projectId, team, onClose, onDone }: {
+function CloseQualValidationDialog({ projectId, team, qualThreshold, onClose, onDone }: {
   projectId: string;
   team: QualBreakdownRow;
+  /** Umbral cualitativo del proyecto (fracción). */
+  qualThreshold: number;
   onClose: () => void;
   onDone: (message: string) => void;
 }) {
@@ -367,6 +391,7 @@ function CloseQualValidationDialog({ projectId, team, onClose, onDone }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const b = team.breakdown;
+  const over = exceedsQualThreshold(b.labelRate, qualThreshold);
 
   async function confirm() {
     setBusy(true);
@@ -411,6 +436,17 @@ function CloseQualValidationDialog({ projectId, team, onClose, onDone }: {
           <textarea value={note} onChange={(e) => setNote(e.target.value)} style={{ minHeight: 50 }}
                     placeholder="Contexto de la validación: qué se revisó, qué se decidió…" />
         </div>
+
+        {over && (
+          <div style={{ marginTop: 12, padding: '11px 13px', background: '#fbe6e6',
+                        borderLeft: '3px solid var(--bad)', borderRadius: '0 7px 7px 0',
+                        fontSize: 12.5, color: '#5a2222' }}>
+            La discrepancia detectada (<b>{pct(b.labelRate ?? 0, 1)}</b>) supera el umbral
+            cualitativo del proyecto (<b>{pct(qualThreshold)}</b>). Cerrar la validación no anula
+            esa marca: el equipo queda por encima de lo admitido y conviene replantear su
+            etiquetado.
+          </div>
+        )}
 
         {error && (
           <div style={{ fontSize: 12.5, color: 'var(--bad)', marginTop: 10 }}>{error}</div>
